@@ -1,0 +1,854 @@
+/// # SLiM code to basal model locally and spatially disruptive selection
+// CAs have a lowerBound and an upperBound both for their values and their contributions to phenotype. Remove them by setting them INF. 
+// Assortative mating with Exponential decay: possible to turn off by commenting mateChoice() call below
+
+//  slim -d FST=0.1 -d EST=0.0 -d varAttackRate=1.0 -d gammaFactor=3.0 -d replicationNumber=0 BaselineCode_Cluster_RecombinaitonSupression_DominanceSwitch.slim
+
+/***/
+
+/// ## Initialization 
+initialize()
+{
+	/// Demographics
+	if (!exists("slimgui")) setSeed(replicationNumber);
+	defineConstant("SimulationEndPoint",    50000); // Tick that ends simulation
+	defineConstant("SimulationSwitchPoint", 800001); // Tick that turns evo. of dominance on
+
+	defineGlobal("subpopCount", 50); // Number of demes
+	defineGlobal("demeSize",    50); // Size of demes
+	if (exists("slimgui")) defineGlobal("FST", 0.1); // Expected FST under neutrality 
+	defineGlobal("dispersalRate", 1 - sqrt(2*FST*demeSize/(1.0 + FST*(2*demeSize-1)))); // Dispersal rate
+	
+	/// Resources
+	defineGlobal("deltaResource", 2.0); 
+	defineGlobal("resource", c(-1.0 * deltaResource, +1.0 * deltaResource)); // 2 Resource types
+	if (exists("slimgui")) defineGlobal("EST", 0.0); // E_ST
+	
+	// Resources distribution
+	p = 0.5 * (1 - sqrt(EST));
+	q = 0.5 * (1 + sqrt(EST));
+	resourceA = c(p, 1.0 - p);
+	resourceB = c(q, 1.0 - q);
+	defineGlobal("resourceDist", c(p, q) ); // Resource distribution in each patch type
+	defineGlobal("meanResource", 1.0 - p - q); // Global resource mean
+	
+	/// Attack rate
+	if (exists("slimgui")) defineGlobal("varAttackRate", 1.0); // Var attack rate (generalist vs specialist)
+	defineGlobal("sdAttackRate", sqrt(varAttackRate)); // Sd attack rate
+	defineGlobal("norm", -0.5 / sdAttackRate^2);
+	
+	/// Genetic architecture
+	defineGlobal("Lloci", 20);
+	defineGlobal("Lstep", 0.5);
+	defineGlobal("MutLowerThreshold", -2.0 * Lstep / Lloci);
+	defineGlobal("CappingAllelicValue", INF);
+	defineGlobal("MutUpperThreshold", CappingAllelicValue + 2.0 * Lstep / Lloci);
+	defineGlobal("CappingAllelicValueFINITE", isFinite(CappingAllelicValue));
+	
+	// Setting the initial condition on gene expression
+	defineGlobal("iniDist", "eq");    // Controls distribution of effect size across loci
+	if (exists("slimgui")) defineConstant("gammaFactor", 3.0); // Controls redundancy
+
+	/// Deleterious mutations
+	defineGlobal("DMs", 0.0);
+	defineGlobal("mutateRateDM", 0.0);
+	
+	/// Mutation types
+	initializeMutationType("m1", 0.5, "n", 0.0, Lstep / Lloci); // Continuum of allele model
+	initializeMutationType("m2", 0.5, "n", 0.0, Lstep / Lloci); // QTL's
+	initializeMutationType("m3", 0.5, "n", 0.0, Lstep / Lloci); // Affinities
+	initializeMutationType("m4", 0.5, "f", 0.0); // Inversions
+	initializeMutationType("m5", 0.5, "f", 1.0); // Recombination modifier
+	initializeMutationType("m6", 1.0/(2.0-DMs), "f", -DMs*(2.0-DMs)); //  Deleterious mutations
+	
+	// No stacking of effects, no substitution, colors
+	c(m1, m2, m3, m5).convertToSubstitution = F;
+	c(m1, m2, m3, m5).mutationStackPolicy = "l";
+	m4.color = "white";
+	
+	/// Mutation map
+	// Mutation rates
+	defineGlobal("mutateRateQTL",                   1e-4);
+	defineGlobal("mutateRateExpression",            0.00);
+	defineGlobal("mutateRateAffinity",              0.00);
+	defineGlobal("mutateRateRecombinationModifier", 0.00);
+	initializeMutationRate(mutateRateRecombinationModifier + mutateRateQTL + mutateRateExpression + mutateRateAffinity + mutateRateDM);
+	
+	// Creating the cis-structure of the genome	
+	initializeGenomicElementType(1, c(m5, m1, m2, m3, m6), c(mutateRateRecombinationModifier, mutateRateExpression, mutateRateQTL, mutateRateAffinity, mutateRateDM));
+	initializeGenomicElement(g1, 0, Lloci - 1);
+	
+	/// Recombination map
+	//initializeRecombinationRate( 0.5*(1 - exp(-0.02*135/Lloci)) );
+	initializeRecombinationRate( 0.5 );
+	defineGlobal("Rstep", 0.01); // Standard deviation in recombination modifiers
+	defineGlobal("INVERSIONS", T); // TRUE for recombination model II, FALSE for recombination model I
+	defineGlobal("MeanInversionLength", 4); // Mean size of inversions
+	defineGlobal("InversionProbability", 1e-5); // Inversion rate per genome
+}
+
+mutationEffect(m1) { return 1.0; } // No effect on "fitness" but rather fitnessScaling
+mutationEffect(m2) {	return 1.0; } // No effect on "fitness" but rather fitnessScaling
+mutationEffect(m3) {	return 1.0; } // No effect on "fitness" but rather fitnessScaling
+mutationEffect(m4) { return 1.0; } // No effect on "fitness" 
+mutationEffect(m5) { return 1.0; } // No effect on "fitness" 
+
+/***/
+
+/// ## Defining mutations types
+mutation(m2) /* QTLs (diallelic: +1 or -1)*/
+{
+	mutpos = mut.position;
+	allMuts = haplosome.mutationsOfType(m2);
+	if (size(allMuts) == 0)
+		return F;
+	newmut = -1.0 * allMuts[allMuts.position == mutpos].selectionCoeff;
+	mut.setSelectionCoeff(newmut);
+	return T;
+}
+
+mutation(m1) /* Expression modifier (CA) */
+{
+	mutpos = mut.position;
+	allMuts = genome.mutationsOfType(m1);
+	parentalMut = allMuts[allMuts.position == mutpos];
+	if (size(parentalMut) == 0)
+		return F;
+	prev = parentalMut.selectionCoeff;
+	newmut = rnorm(1, mean=0, sd=Lstep / Lloci);
+	mut.setSelectionCoeff(mutBounds(prev + newmut));
+	return T;
+}
+
+mutation(m3) /* Affinity modifier (CA) */
+{
+	mutpos = mut.position;
+	allMuts = haplosome.mutationsOfType(m3);
+	parentalMut = allMuts[allMuts.position == mutpos];
+	if (size(parentalMut) == 0)
+		return F;
+	prev = parentalMut.selectionCoeff;
+	newmut = rnorm(1, mean=0, sd=Lstep / Lloci);
+	mut.setSelectionCoeff(lowerBound(prev + newmut));
+	return T;
+}
+
+mutation(m5) /* Recombination modifier (CA) */
+{
+	mutpos = mut.position;
+	allMuts = haplosome.mutationsOfType(m5);
+	parentalMut = allMuts[allMuts.position == mutpos];
+	if (size(parentalMut) == 0)
+		return F;
+	prev = parentalMut.selectionCoeff;
+	newmut = rnorm(1, mean=0, sd=Rstep);
+	mut.setSelectionCoeff(max(0.0 - 2.0 * Rstep, min(prev + newmut, 1.0 + 2.0 * Rstep))); // Makes sure it is between -2R and 1+2R inclusive
+	return T;
+}
+
+/***/
+///## Modifying Recombination map
+
+1: recombination()
+{
+	if(mutateRateRecombinationModifier>0.0){
+		/// Model I: continuum of alleles 
+		
+		recom1 = haplosome1.mutationsOfType(m5).selectionCoeff;
+		recom1 = pmax(0.0, recom1); // Caps bottom to 0
+		recom1 = pmin(1.0, recom1); // Caps top to 1
+		
+		recom2 = haplosome2.mutationsOfType(m5).selectionCoeff;
+		recom2 = pmax(0.0, recom2); // Caps bottom to 0
+		recom2 = pmin(1.0, recom2); // Caps top to 1
+		
+		// Additive effects between homologs
+		recombMap = 0.5 * (recom1 + recom2) / 2.0;
+		recombMap_reparam = -log(1.0 - recombMap);
+		
+		// Sampling the number of crossovers
+		lambda = sum(recombMap_reparam);
+		if (lambda > 0.0){ n = rpois(1, lambda); } else { n = 0; }
+		
+		// Sampling n breakpoints
+		breakpoints = sample(1:Lloci - 1, n, replace=T, weights=recombMap_reparam);
+	} else if (INVERSIONS) {
+		/// Model II: inversions 
+		invs1 = haplosome1.mutationsOfType(m4);
+		invs2 = haplosome2.mutationsOfType(m4);
+		
+		if(size(invs1) == 0 & size(invs2) == 0){ return F; }// if no inversions, no change in breakpoints
+		
+		invsHet = setSymmetricDifference(invs1, invs2); // heterozygous inversions
+		invsHomo = setIntersection(invs1, invs2);       // homozogyous inversions
+		
+		for (inv in invsHomo) {
+			start = inv.position;
+			end = start + inv.selectionCoeff;
+			
+			insideInv = (breakpoints > start) & (breakpoints <= end);
+			if(sum(insideInv) % 2 == 0){ next; } // Nothing to do if even number of points
+			
+			left = (breakpoints == start);
+			right = (breakpoints == end + 1);
+			
+			if(sum(left) > 0 & sum(right) > 0){
+				breakpoints = sort(c(breakpoints[!(left | right)]));
+			} else if(sum(left) > 0 | sum(right) > 0){
+				breakpoints = sort(c(breakpoints[!(left | right)],
+					c(start, end + 1),
+					c(start-2, end + 3)[c(sum(left)>0,sum(right)>0)]));
+			} else if(sum(c(left,right)) == 0){
+				breakpoints = sort(c(breakpoints, c(start, end + 1)));
+			}
+		}
+		
+		for (inv in invsHet){
+			start = inv.position;
+			end = start + inv.selectionCoeff;
+			
+			insideInv = (breakpoints > start) & (breakpoints <= end);
+			breakpoints = breakpoints[!insideInv];
+		}
+	} else {
+		return F; //No changes to breakpoints
+	}
+	
+	// Sorting and uniquing
+	breakpoints = asInteger(sort(unique(breakpoints, preserveOrder=F)));
+	return T;
+}
+
+1 early() /* Clear files */
+{
+	/// Resets all files
+	//if(!exists("slimgui")) writeFile(filename(1), paste(c('#' + date() + time()) ));
+	//if(!exists("slimgui")) writeFile(filename(2), paste(c('#' + date() + time()) ));
+	//if(!exists("slimgui")) writeFile(filename(3), paste(c('#'+date()+time())));
+	//if(!exists("slimgui")) writeFile(filename(10), paste(c('#' + date() + time()) ));
+	//if(!exists("slimgui")) writeFile(filename(11), paste(c('#' + date() + time()) ));
+	//if(!exists("slimgui")) writeFile(filename(20), paste(c('#' + date() + time()) ));
+	//if(!exists("slimgui")) writeFile(filename(21), paste(c('#' + date() + time()) ));
+	if(!exists("slimgui")) writeFile(filename(51), paste(c('#' + date() + time()) ));
+	//if(!exists("slimgui")) writeFile(filename(61), paste(c('#' + date() + time()) ));
+}
+
+
+/***/
+/// ## Forward simulation
+1 early() /* Initialization of population and genomes */
+{
+	/// Set populations and migration rates
+	for (i in 1:subpopCount)
+	{
+		sim.addSubpop(i, demeSize);
+		sim.subpopulations[i - 1].tag = asInteger(i % 2); // Type of subpopulation
+	}
+	
+	for (i in 1:(subpopCount - 1))
+		for (j in (i + 1):subpopCount)
+		{
+			sim.subpopulations[i - 1].setMigrationRates(j, dispersalRate / (subpopCount - 1));
+			sim.subpopulations[j - 1].setMigrationRates(i, dispersalRate / (subpopCount - 1));
+		}
+	
+	/// Set genomes and all mutations
+	// with monomorphic QTLs +1 and additive effects
+	pos = seq(0, Lloci - 1);
+	
+	// Recombination modifier
+	sim.subpopulations.individuals.haploidGenome1.addNewMutation(m5, 1.0, pos);
+	sim.subpopulations.individuals.haploidGenome2.addNewMutation(m5, 1.0, pos);
+
+	if (iniDist == "eq")       iniexp = gammaFactor * deltaResource / Lloci; 
+	else if (iniDist == "exp") iniexp = rexp(Lloci, mu = gammaFactor * deltaResource/Lloci);
+	else if (iniDist == "uni") iniexp = runif(Lloci, max = 2.0 * gammaFactor * deltaResource/Lloci);
+ 	iniexp = gammaFactor * deltaResource / Lloci	* iniexp / mean(iniexp);
+	
+	defineConstant("initialExpression", iniexp);
+	if (exists("slimgui")){ catn(initialExpression);}
+	
+	sim.subpopulations.individuals.haploidGenome1.addNewMutation(m1, initialExpression, pos);
+	sim.subpopulations.individuals.haploidGenome2.addNewMutation(m1, initialExpression, pos);
+	
+	// Gene affinity modifier
+	sim.subpopulations.individuals.haploidGenome1.addNewMutation(m3, 1.0, pos);
+	sim.subpopulations.individuals.haploidGenome2.addNewMutation(m3, 1.0, pos);
+	
+	// Gene direction
+	sim.subpopulations.individuals.haploidGenome1.addNewMutation(m2,  1.0, pos);
+	sim.subpopulations.individuals.haploidGenome2.addNewMutation(m2, -1.0, pos);
+	
+	if(mutateRateDM > 0){
+		// Add a few deleterious mutations to genetic background
+		sample(sim.subpopulations.haplosomes, 100).addNewDrawnMutation(m6, rdunif(300, 0, Lloci-1));
+	}
+}
+
+1: late() /* Basic life-cycle, setting fitnessScale */
+{
+	// For all individuals
+	sim.subpopulations.individuals.tagF = sapply(sim.subpopulations.individuals, "getAttackRate(applyValue);");
+	
+	// For each subpopulation
+	for (pi in sim.subpopulations)
+	{
+		// Get attack rates
+		attackRates = pi.individuals.tagF;
+		
+		// Total comsuption of all individuals
+		totalAttackDist = c(totalAttackOnFocalResource(resource[0], attackRates), totalAttackOnFocalResource(resource[1], attackRates));
+		
+		// Resource1
+		focalAttackDist = exp(norm * (attackRates - resource[0])^2);
+		x1 = resourceDist[asInteger(pi.id % 2)] * focalAttackDist / totalAttackDist[0];
+		
+		// Resource2
+		focalAttackDist = exp(norm * (attackRates - resource[1])^2);
+		x2 = resourceDist[asInteger((pi.id + 1) % 2)] * focalAttackDist / totalAttackDist[1];
+		
+		// Set fitnessScaling as the sum of both resources
+		pi.individuals.fitnessScaling = x1 + x2;
+	} // end loop
+	
+	
+	/// Add structural mutations (inversions)
+	if(INVERSIONS){
+		nInversions = rbinom(1, 2*demeSize*subpopCount, InversionProbability);
+		newInverted = sample(sim.subpopulations.haplosomes, nInversions);
+		for (genome in newInverted){
+			inversionLength = min(Lloci, rpois(1, MeanInversionLength));
+			inversionStart = rdunif(1, 0, Lloci-1-inversionLength);
+			inversionEnd = inversionStart+inversionLength;
+			invertedPos = invertedPositions(genome);
+			
+			overlappingInversions = overlapingInversions(genome, inversionStart, inversionLength);
+			
+			if(size(overlappingInversions) == 0){  // No overlaps
+				newInv = genome.addNewMutation(m4, inversionLength, inversionStart);
+			} else {
+				genome.removeMutations(overlappingInversions);
+				newStartPosition = min(c(inversionStart, overlappingInversions.position));
+				newEndPosition   = max(c(inversionStart+inversionLength, overlappingInversions.position+overlappingInversions.selectionCoeff));
+				newInv = genome.addNewMutation(m4, newEndPosition-newStartPosition+1, newStartPosition);
+			}
+		}
+	}
+}
+
+SimulationSwitchPoint late() /* Switch on dominance evolution */ {
+	defineGlobal("mutateRateAffinity",   0.01);
+	g1.setMutationFractions(c(m5, m1, m2, m3, m6), c(mutateRateRecombinationModifier, mutateRateExpression, mutateRateQTL, mutateRateAffinity, mutateRateDM));
+}
+
+SimulationEndPoint late() /* Ending simulation */
+{
+	gen = sim.cycle;
+	
+	// Final print
+	//sim.outputFull(filename(gen));
+	sim.simulationFinished();
+}
+
+/***/
+/// ## Analysis and outputting
+seq(2, SimulationEndPoint, 200) late() /* Printing */ {
+	if (exists("slimgui")) return; // Not in SLiMgui
+	
+	gen = sim.cycle;
+	//printAllMuts(gen); // Print all mutations
+	// printRecombinationMap(gen); // Prints recombination map
+	// printIndividual(gen); // Prints a list of all phenotypes
+	// printInversions(gen); // Prints all inversions
+	//printInformationForFig1(gen);
+	//printInformationForFigS1(gen);
+	//printInformationForFig2(gen);
+	//printInformationForFig2_dominance(gen); // Prints the average genetic dominance
+	printInformationForFig5_inversions(gen); // Prints information for inversions
+	//printInformationForFig4C(gen); // Information about LD and number of inversions
+	
+}
+
+
+seq(2, SimulationEndPoint, 250) late() /* Plotting */ {
+	if (!exists("slimgui")) return;
+	gen = sim.cycle;
+	//printInformationForFig5_inversions(gen);
+	
+	/// Initialize all plots
+	if (gen == 2){
+		defineGlobal("RSCRIPT", "/usr/local/bin/rscript");
+		defineConstant("pngPath", writeTempFile("plot_", ".png", ""));
+		slimgui.openDocument(pngPath);
+		defineConstant("pngPath2", writeTempFile("plot_", ".png", ""));
+		slimgui.openDocument(pngPath2);
+		defineConstant("pngPath3", writeTempFile("plot_", ".png", ""));
+		slimgui.openDocument(pngPath3);
+		defineConstant("pngPath4", writeTempFile("plot_", ".png", ""));
+		slimgui.openDocument(pngPath4);
+		defineGlobal("recombTime", rep(1.0, Lloci));
+		defineConstant("pngPath5", writeTempFile("plot_", ".png", ""));
+		slimgui.openDocument(pngPath5);
+		defineGlobal("gammaTime", initialExpression );
+	}
+	
+	/// Plot 1
+	phenos = sim.subpopulations.individuals.tagF;
+	rstr = paste('{x <- c(' + paste(phenos, sep=", ") + ')', 'png(width=4, height=4, units="in", res=72, file="' + pngPath + '")', 'par(mar=c(4.0, 4.0, 1.5, 1.5))', 'hist(x, xlim=c(-6, 6), breaks=seq(-8, 8, 0.21), xlab="Phenotype", ylab="Frequency", main="Phenotype distribution | Gen. ' + asString(gen) + '", cex.axis=0.95, cex.lab=1.2, mgp=c(2.5, 0.7, 0), col="red", lwd=2)', 'box()', 'dev.off()', '}', sep=";");
+	
+	// Run plot1
+	scriptPath = writeTempFile("plot_", ".R", rstr);
+	system(RSCRIPT, args=scriptPath);
+	deleteFile(scriptPath);
+	
+	/// Plot 2
+	fits = demeSize * sim.subpopulations.individuals.fitnessScaling;
+	rstr = paste('{x <- c(' + paste(phenos, sep=", ") + ')', 'y <- c(' + paste(fits, sep=", ") + ')', 'png(width=4, height=4, units="in", res=72, file="' + pngPath2 + '")', 'par(mar=c(4.0, 4.0, 1.5, 1.5))', 'plot(x, y, xlim=c(-4.1, 4.1), ylim=c(1.0/3.0, 3.0), xlab="Phenotype", ylab="Fitness", main="Fitness | Gen. ' + asString(gen) + '", cex.axis=0.95, cex.lab=1.2, mgp=c(2.5, 0.7, 0), pch=19, cex=0.1, log="y")', 'abline(h=1.0, col="grey")', 'box()', 'dev.off()', '}', sep=";");
+	
+	// Run plot2
+	scriptPath2 = writeTempFile("plot_", ".R", rstr);
+	system(RSCRIPT, args=scriptPath2);
+	deleteFile(scriptPath2);
+	
+	/// Plot 3
+	htValues = sapply(sample(sim.subpopulations.haplosomes, 100), "getAttackRateHaplotype(applyValue);");
+	rstr = paste('{x <- c(' + paste(htValues, sep=", ") + ')', 'png(width=4, height=4, units="in", res=72, file="' + pngPath3 + '")', 'par(mar=c(4.0, 4.0, 1.5, 1.5))', 'hist(x, xlim=c(-10, 10), breaks=seq(-20, 20, 0.24), xlab="Haplotype value", ylab="Frequency", main="Haplotype dist. | Gen. ' + asString(gen) + '", cex.axis=0.95, cex.lab=1.2, mgp=c(2.5, 0.7, 0), col="darkgreen", lwd=2)', 'box()', 'dev.off()', '}', sep=";");
+	
+	// Run plot3
+	scriptPath = writeTempFile("plot_", ".R", rstr);
+	system(RSCRIPT, args=scriptPath);
+	deleteFile(scriptPath);
+	
+	/// Plot 4
+	if(!INVERSIONS){
+		recombs = sim.subpopulations.haplosomes.mutationsOfType(m5).selectionCoeff;
+		recombs = pmax(0.0, recombs);
+		recombs = pmin(1.0, recombs);
+		recombs = sapply(1:Lloci - 1, 'mean(matrix(recombs,nrow=Lloci)[applyValue,]);');
+		defineGlobal("recombTime", c(recombTime, recombs));
+	} else {
+		inversions =  sapply(sim.subpopulations.haplosomes, 'invertedPositions(applyValue);');
+		if(size(inversions)==0){
+			defineGlobal("recombTime", c(recombTime, rep(1.0, Lloci)));
+		} else {
+			inversions = 1.0 - sapply(1:Lloci - 1, 'sum(inversions==applyValue)/(2*demeSize*subpopCount);');
+			defineGlobal("recombTime", c(recombTime, inversions));
+		}
+	}
+	
+	rstr = paste('{x <- c(' + paste(recombTime, sep=", ") + ')', 'png(width=4, height=4, units="in", res=72, file="' + pngPath4 + '")', 'par(mar=c(4.0, 4.0, 1.5, 1.5))', 'image(y=1:' + asString(Lloci) + ',t(matrix(data=x, byrow=F, nrow=' + asString(Lloci) + ')), xlab="Generations", ylab="Locus", main="Recombination map | Gen. ' + asString(gen) + '", cex.axis=0.95, cex.lab=1.2, mgp=c(2.5, 0.7, 0), zlim = c(0, 1))', 'box()', 'dev.off()', '}', sep=";");
+	
+	// Run plot4
+	scriptPath = writeTempFile("plot_", ".R", rstr);
+	system(RSCRIPT, args=scriptPath);
+	deleteFile(scriptPath);
+	
+	/// Plot 5
+	gammas = sim.subpopulations.haplosomes.mutationsOfType(m1).selectionCoeff;
+	gammas = pmax(0.0, gammas);
+	gammas = sapply(1:Lloci - 1, 'mean(matrix(gammas,nrow=Lloci)[applyValue,]);');
+	defineGlobal("gammaTime", c(gammaTime, gammas));
+	
+	rstr = paste('{x <- c(' + paste(gammaTime, sep=", ") + ')', 'png(width=4, height=4, units="in", res=72, file="' + pngPath5 + '")', 'par(mar=c(4.0, 4.0, 1.5, 1.5))', 'image(y=1:' + asString(Lloci) + ',t(matrix(data=x, byrow=F, nrow=' + asString(Lloci) + ')), xlab="Generations", ylab="Locus", main="Effect sizes | Gen. ' + asString(gen) + '", cex.axis=0.95, cex.lab=1.2, mgp=c(2.5, 0.7, 0), zlim = c(0, 5))', 'box()', 'dev.off()', '}', sep=";");
+	
+	// Run plot4
+	scriptPath = writeTempFile("plot_", ".R", rstr);
+	system(RSCRIPT, args=scriptPath);
+	deleteFile(scriptPath);
+}
+
+/***/
+
+/// ## Defining functions 
+function (float)totalAttackOnFocalResource(float fixedResource, float attackRatesVector)
+{
+	dist = attackRatesVector - fixedResource;
+	vec = exp(norm * dist * dist);
+	return sum(vec);
+}
+
+function (float)positivePart(float x)
+{
+	return ifelse(x > 0.0, x, 0.0);
+}
+
+function (float)phenoBounds(float x)
+{
+	// Both lower and upper bound for phenotype
+	// Only  used for printing -- too slow
+	return sapply(x, "applyValue < 0.0 ? 0.0 else (applyValue > CappingAllelicValue ? CappingAllelicValue else applyValue);");
+}
+
+function (float)mutBounds(float x)
+{ // Both lower and upper bound for gamma allele
+	return (x < MutLowerThreshold ? MutLowerThreshold else (x > MutUpperThreshold ? MutUpperThreshold else x));
+}
+
+function (float)lowerBound(float x)
+{ // Bound for affinity allele
+	return (x < MutLowerThreshold ? MutLowerThreshold else x);
+}
+
+function (float)getAttackRate(o<Individual>$ focal) /* Genotype-phenotype mapping */
+{
+	// Get all alleles in both genomes
+	A1s = focal.haploidGenome1.mutationsOfType(m2).selectionCoeff;
+	G1s = focal.haploidGenome1.mutationsOfType(m1).selectionCoeff;
+	D1s = focal.haploidGenome1.mutationsOfType(m3).selectionCoeff;
+	A2s = focal.haploidGenome2.mutationsOfType(m2).selectionCoeff;
+	G2s = focal.haploidGenome2.mutationsOfType(m1).selectionCoeff;
+	D2s = focal.haploidGenome2.mutationsOfType(m3).selectionCoeff;
+	
+	// Makes sure affinity is positive and calculates genetic dominance h
+	d1 = pmax(D1s, 0.0);
+	d2 = pmax(D2s, 0.0);
+	Hs = ifelse(d1 + d2 > 0, d1 / (d1 + d2), 0.5);
+	
+	// Makes sure that gene expression is positive
+	g1s = pmax(0.0, G1s);
+	g2s = pmax(0.0, G2s);
+	if (CappingAllelicValueFINITE)
+	{
+		g1s = pmin(CappingAllelicValue, g1s);
+		g2s = pmin(CappingAllelicValue, g2s);
+	}
+	
+	// Sum the effects of all loci
+	return sum(A1s * Hs * g1s) + sum(A2s * (1.0 - Hs) * g2s);
+}
+
+function (float)getAttackRateHaplotype(o<Haplosome>$ focal) /* Genotype-phenotype mapping of a single genome */
+{
+	// Get all alleles in both genomes
+	A1s = focal.mutationsOfType(m2).selectionCoeff;
+	G1s = focal.mutationsOfType(m1).selectionCoeff;
+	
+	// Makes sure that gene expression is positive
+	g1s = pmax(0.0, G1s);
+	if (CappingAllelicValueFINITE)
+	{
+		g1s = pmin(CappingAllelicValue, g1s);
+	}
+	
+	// Sum the effects of all loci
+	return sum(A1s * g1s);
+}
+
+function (integer)invertedPositions(o<Haplosome>$ genome) /* Return all inverted positions */
+{
+	invs = genome.mutationsOfType(m4);
+	invertedPositions = c();
+	for (inv in invs){
+		invertedPositions = c(invertedPositions, inv.position + 0:asInteger(inv.selectionCoeff));
+	}
+	
+	return sort(invertedPositions);
+}
+
+function (o<Mutation>)overlapingInversions(o<Haplosome>$ genome, integer start, integer length) /* Return overlapping mutations */
+{
+	end = start+length;
+	positionsNewInv = max(0, start-1):min(end+1, Lloci-1);
+	
+	invs = genome.mutationsOfType(m4);
+	if(size(invs) == 0) return c();
+	
+	overlappingMutations = c();
+	
+	for (inv in invs){
+		positionsAlreadyInverted = inv.position + 0:asInteger(inv.selectionCoeff);
+		if( size(setIntersection(positionsNewInv, positionsAlreadyInverted)) > 0 )
+			overlappingMutations = c(overlappingMutations, inv);
+	}
+	
+	return overlappingMutations;
+}
+
+function (float$)varP(numeric x){ return mean(x^2)-mean(x)^2; }
+
+function (float$)JaccardIndex(* x, * y){ return size(setIntersection(x, y))/size(setUnion(x, y)); }
+
+function (float$)StructuralMutationLoad(o<Individual>$ focalInd){
+	invs1 = focalInd.haploidGenome1.mutationsOfType(m4);
+	invs2 = focalInd.haploidGenome2.mutationsOfType(m4);
+	
+	if(size(invs1) == 0 & size(invs2) == 0){ return 1.0; } // if no inversions, no load
+	
+	invsHet = setSymmetricDifference(invs1, invs2); // heterozygous inversions
+	if(size(invsHet) == 0){ return 1.0; } // all inversions are homozygous
+	
+	load = 1.0;
+	for(inv in invsHet) load = load - 0.02*(inv.selectionCoeff / Lloci)^0.5;
+
+	return max(0.0, load);
+}
+
+function (numeric)dif(numeric x) {
+
+    if (size(x) < 2)
+
+        return numeric(0);
+
+    return x[1:(size(x)-1)] - x[0:(size(x)-2)]; //next minus previous
+
+}
+
+/***/
+///## Printing functions
+
+function (string)filename(integer id)
+{
+	//x = "/work/FAC/FBM/DEE/cmullon/default/genarch/ConcentrationViaRecombination_Dominance_batch3"; // change this line for filename and folder place
+	x = "~/Downloads/linkageInversions_freeRecomb/linkageInversions_";
+	//x = "~/Downloads/fig4Cfinal_";
+	
+	x = x + iniDist + "_";
+	x = x + getSeed() + "_";
+	x = x + ifelse(gammaFactor > 1.1, "withRedundancy", "withoutRedundancy") + "_";
+
+	if (id == 0) x = x + "popInfo";
+	if (id == 1) x = x + "indInfo";
+	if (id == 2) x = x + "mutInfo";
+	if (id == 3) x = x + "recombInfo";
+	if (id == 4) x = x + "invInfo";
+	
+	// Generating data for Figures
+	if (id == 10) x = x + "infoFig1";
+	if (id == 11) x = x + "infoFigS1";
+	if (id == 20) x = x + "infoFig2";
+	if (id == 21) x = x + "infoFig2dom";
+	if (id == 51) x = x + "infoFig5inv";
+	if (id == 61) x = x + "infoFig4C";
+
+	if (id >= 500) x = x + "outputFull_gen=" + id;
+	x = x + "_dRes=" + deltaResource + "_FST=" + FST;
+	x = x + "_EST=" + EST + "_varg=" + varAttackRate;
+	x = x + "_Lloci=" + Lloci;
+
+	return x + "_.txt";
+}
+
+function (void)printAllMuts(integer gen) /* Prints information about all mutations in a mutInfo file */
+{
+	fn = filename(2);
+	for (i in 1:subpopCount)
+	{
+		j = 0;
+		for (focal in sim.subpopulations[i - 1].individuals)
+		{
+			A1s = focal.genome1.mutationsOfType(m2).selectionCoeff;
+			G1s = focal.genome1.mutationsOfType(m1).selectionCoeff;
+			D1s = focal.genome1.mutationsOfType(m3).selectionCoeff;
+			R1s = focal.genome1.mutationsOfType(m5).selectionCoeff;
+			
+			A2s = focal.genome2.mutationsOfType(m2).selectionCoeff;
+			G2s = focal.genome2.mutationsOfType(m1).selectionCoeff;
+			D2s = focal.genome2.mutationsOfType(m3).selectionCoeff;
+			R2s = focal.genome2.mutationsOfType(m5).selectionCoeff;
+			
+			for (x in 0:(Lloci - 1))
+			{
+				writeFile(fn, paste(c(gen, i - 1, j, x, 1, A1s[x], phenoBounds(G1s[x]), positivePart(D1s[x]), R1s[x])), append=T);
+				writeFile(fn, paste(c(gen, i - 1, j, x, 2, A2s[x], phenoBounds(G2s[x]), positivePart(D2s[x]), R2s[x])), append=T);
+			}
+			j = j + 1;
+		}
+	}
+}
+
+function (void)printRecombinationMap(integer gen) /* Prints information about recombination map in a recombInfo file */
+{
+	fn = filename(3);
+	mutsR = sim.subpopulations.haplosomes.mutationsOfType(m5);
+	recombs = mutsR.selectionCoeff;
+	recombs = pmax(0.0, recombs);
+	recombs = pmin(1.0, recombs);
+	recom = sapply(1:Lloci - 1, 'mean(matrix(recombs,nrow=Lloci)[applyValue,]);');
+	for (x in 0:(Lloci - 1))
+	{
+		writeFile(fn, paste(c(gen, x, recom[x])), append=T);
+	}
+}
+
+function (void)printIndividual(integer gen) /* Prints information about phenotypes in a indInfo file */
+{
+	fn = filename(1);
+	for (ind in sim.subpopulations.individuals)
+	{
+		writeFile(fn, paste(c(gen, ind.subpopulation.id, ind.tagF)), append=T);
+	}
+}
+
+function (void)printInversions(integer gen) /* Prints information about inversions in a invInfo file */
+{
+	fn = filename(4);
+	CommonInversions = sim.mutationsOfType(m4)[sim.mutationFrequencies(NULL, sim.mutationsOfType(m4)) > 0.01];
+	
+	nInv = sim.subpopulations.haplosomes.countOfMutationsOfType(m4);
+	invHaploConcentration = varP(nInv)/mean(nInv);
+	
+	for (inv in CommonInversions)
+	{
+		writeFile(fn, paste(c(gen, invHaploConcentration, inv.position, inv.selectionCoeff, sum(initialExpression[inv.position+0:asInteger(inv.selectionCoeff)]) , sim.mutationFrequencies(NULL, inv))), append=T);
+	}
+}
+
+function (void)printInformationForFig1(integer gen) /* Prints information produce plot 1 */
+{
+	fn = filename(10);
+	mutsR = sim.subpopulations.haplosomes.mutationsOfType(m5);
+	recombs = mutsR.selectionCoeff;
+	recombs = pmax(0.0, recombs);
+	recombs = pmin(1.0, recombs);
+	// Average across individuals for the same position
+	recom = sapply(seqLen(Lloci), 'mean(matrix(recombs,nrow=Lloci)[applyValue,]);');
+
+	qtls = sim.subpopulations.haplosomes.mutationsOfType(m2).selectionCoeff;
+	qtl_freq = 0.5*sapply(seqLen(Lloci), 'mean(matrix(qtls,nrow=Lloci)[applyValue,]);') + 0.5;
+
+	chrsValue = sapply(sample(sim.subpopulations.haplosomes, Lloci), "getAttackRateHaplotype(applyValue);");
+
+	inds = sim.subpopulations.individuals;
+
+	A1s = inds.haploidGenome1.mutationsOfType(m2).selectionCoeff;
+	A2s = inds.haploidGenome2.mutationsOfType(m2).selectionCoeff;
+	het = ((A1s+A2s)==0);
+
+	D1s = inds.haploidGenome1.mutationsOfType(m3).selectionCoeff;
+	D2s = inds.haploidGenome2.mutationsOfType(m3).selectionCoeff;
+	d1 = pmax(D1s, 1e-8);
+	d2 = pmax(D2s, 1e-8);
+	
+	H = ifelse(A1s[het] > 0, d1[het], d2[het])/(d1[het]+d2[het]);
+	pos = inds.haploidGenome1.mutationsOfType(m2).position[het];
+	
+	dom_values_per_locus = sapply(seqLen(Lloci), "mean(H[pos == applyValue]);");
+
+	for(locus in seqLen(Lloci)){
+		line = paste(c(gen, locus, recombs[locus], qtl_freq[locus], chrsValue[locus], dom_values_per_locus[locus]));
+		writeFile(fn, line, append=T);
+	}
+}
+
+function (void)printInformationForFigS1(integer gen) /* Prints information produce plot 2 */
+{
+	fn = filename(11);
+	
+	qtls = matrix(sim.subpopulations.haplosomes.mutationsOfType(m2).selectionCoeff, nrow=Lloci);
+	LDs =  matrix(sapply(seqLen(Lloci*Lloci), 'row=asInteger(applyValue/Lloci); col=asInteger(applyValue%Lloci); ld=mean(qtls[row,]*qtls[col,])-mean(qtls[row,])*mean(qtls[col,]); return ld;'), nrow=Lloci);
+
+	for(locus1 in seqLen(Lloci))
+		for(locus2 in seqLen(Lloci)){
+			if(locus2>=locus1) next;
+			line = paste(c(gen, locus1, locus2, LDs[locus1, locus2]));
+			writeFile(fn, line, append=T);
+		}
+}
+
+
+function (void)printInformationForFig2(integer gen) /* Prints information produce plot 2 */
+{
+	fn = filename(20);
+	
+	sampleSize = 500;
+	inds = sapply(sample(sim.subpopulations.individuals, sampleSize), "getAttackRate(applyValue);");
+	chrs = sapply(sample(sim.subpopulations.haplosomes,     sampleSize), "getAttackRateHaplotype(applyValue);");
+
+	for(idx in seqLen(sampleSize)){
+		line = paste(c(gen, inds[idx], chrs[idx]));
+		writeFile(fn, line, append=T);
+	}
+}
+
+
+function (void)printInformationForFig2_dominance(integer gen) /* Prints information produce plot 2 */
+{
+	fn = filename(21);
+	
+	inds = sim.subpopulations.individuals;
+
+	A1s = inds.haploidGenome1.mutationsOfType(m2).selectionCoeff;
+	A2s = inds.haploidGenome2.mutationsOfType(m2).selectionCoeff;
+	het = ((A1s+A2s)==0);
+
+	D1s = inds.haploidGenome1.mutationsOfType(m3).selectionCoeff;
+	D2s = inds.haploidGenome2.mutationsOfType(m3).selectionCoeff;
+	d1 = pmax(D1s, 1e-8);
+	d2 = pmax(D2s, 1e-8);
+	
+	H = ifelse(A1s[het] > 0, d1[het], d2[het])/(d1[het]+d2[het]);
+
+	pHet = mean(het);
+	Hbar = mean(H);
+	Hbar_bias = mean(abs(H-0.5));
+	
+	
+	writeFile(fn, paste(c(gen, pHet, Hbar, Hbar_bias)), append=T);
+}
+
+
+function (void)printInformationForFig5_inversions(integer gen) /* Prints information produce figure regarding multiple inversions */
+{
+
+	fn = filename(51);
+	
+	invs = sim.mutationsOfType(m4);
+	freqs = sim.mutationFrequencies(NULL, invs);
+	invs = invs[freqs>0.1 & freqs<0.9];
+	
+	ninv = length(invs);
+	if(ninv < 2){
+		data = c(gen, ninv, -1, -1, 1, -1); // Adds -1 as a placeholder
+		writeFile(fn, paste(data), append=T);
+	 return;
+	 } //No or single inversion segregating, no LD to calculate
+	
+	// Linkage disequilibrium
+	LDs = calcLD_Rsquared(invs[0], invs[1:(ninv-1)]);
+	
+	// Number of physically unlinked mutations
+	invPos = sort(unique(sapply(invs, "applyValue.position + 1:applyValue.selectionCoeff - 1;"), preserveOrder=F));
+	gaps = dif(invPos);
+	nUnlinkedRegions = 1 + sum(gaps > 1);
+	
+	//Mean distance
+	if(nUnlinkedRegions >= 2){
+		meanDist = sum(gaps[gaps > 1] - 1) / sum(gaps > 1);
+	} else {
+		meanDist = -1;
+	}
+	
+	data = c(gen, ninv, mean(LDs), min(LDs), nUnlinkedRegions, meanDist);
+	writeFile(fn, paste(data), append=T);
+}
+
+
+function (void)printInformationForFig4C(integer gen) /* Prints information produce plot 4c */
+{
+	fn = filename(61);
+	inds = sim.subpopulations.individuals;
+	
+	// Selection coefficients at position p
+	A1s = inds.haploidGenome1.mutationsOfType(m2).selectionCoeff;
+	A2s = inds.haploidGenome2.mutationsOfType(m2).selectionCoeff;
+	pos = inds.haploidGenome1.mutationsOfType(m2).position;
+	
+	for (p in seqLen(Lloci)) {
+		// Filter by position
+		a1 = A1s[pos == p];
+		a2 = A2s[pos == p];
+		
+		// Allele and genotype frequencies at position p
+		freqA = 0.25 * mean(a1 + a2) + 0.5;
+		freqAA = mean(a1 + a2 ==  2);
+		freqAa = mean(a1 + a2 ==  0);
+		freqaa = mean(a1 + a2 == -2);
+		
+		data = c(gen, p, freqA, freqAA, freqAa, freqaa);
+		writeFile(fn, paste(data), append=T);
+	}
+
+}
+
+
+/***/
